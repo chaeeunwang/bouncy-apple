@@ -77,6 +77,7 @@ button:not(:disabled):active{transform:scale(.95)}
 #stand{display:inline-flex;pointer-events:auto;vertical-align:middle;gap:5px;margin:0 12px 12px 0;padding:8px 13px;background:#151c22da;border:1px solid #ffffff42;border-radius:20px;font-size:14px;box-shadow:0 2px 8px #0002}
 #stand:not([hidden])+#hint{vertical-align:middle;margin-bottom:12px;font-size:clamp(12px,3vw,16px)}
 #hint{display:inline-block;margin-bottom:clamp(10px,2.1dvh,24px);font-size:clamp(14px,1.96dvh,19px);font-weight:650;letter-spacing:-.028em;color:white;text-shadow:0 1px 3px #2b1d10c9,0 2px 11px #291203ac;line-height:1.4;word-break:keep-all}
+#hint button{pointer-events:auto;font:inherit;letter-spacing:inherit;text-shadow:inherit;white-space:normal}
 #dock{width:min(100%,428px);margin-inline:auto;pointer-events:auto;gap:5px;padding:9px 10px;border-radius:26px;box-shadow:0 10px 38px #160b0036,inset 0 1px #fff1;justify-content:space-between}
 #dock button{height:clamp(57px,7.9dvh,70px);border-radius:18px;min-width:0}
 .tool{flex:1;font-size:17px;position:relative}
@@ -1479,16 +1480,31 @@ new ResizeObserver(fit).observe(stage);
 function supported(){
   return body.bottom-Math.max(...body.fruit.map(p=>p.y+.94))>=.1;
 }
+const tipKey="bouncy.appleTipDismissed.v1";
+const appleTip=document.createElement("button");
+appleTip.textContent="사과를 눌러 튕기고, 옆으로 굴리거나 위로 던져 보세요";
+appleTip.title="안내 닫기";
+let tipDismissed=false;
+try {tipDismissed=localStorage.getItem(tipKey)==="true"}
+catch {console.warn("사과 안내 설정을 불러올 수 없어요.")}
+function dismissTip(){
+  if(tipDismissed)return;
+  tipDismissed=true;
+  try {localStorage.setItem(tipKey,"true")}
+  catch {console.warn("이 창에서만 사과 안내를 숨겨요.")}
+}
+appleTip.onclick=()=>{dismissTip();hint()};
 function hint(message){
-  $("hint").textContent=message || (cameraMode?"화면을 끌어 시점을 돌리세요":mode==="fork"?"사과에서 포크를 꽂을 곳을 누르세요":
+  const content=message || (cameraMode?"화면을 끌어 시점을 돌리세요":mode==="fork"?"사과에서 포크를 꽂을 곳을 누르세요":
     mode==="attach"?"연결할 방향을 골라 사과 옆에 놓으세요":
     motion.free?"사과를 다시 잡아 보세요":
-    !supported()?"사과를 위로 던지거나 옆으로 굴려 보세요":"사과를 눌러 튕기고, 옆으로 굴리거나 위로 던져 보세요");
+    !supported()?"사과를 위로 던지거나 옆으로 굴려 보세요":tipDismissed?"":appleTip);
+  $("hint").replaceChildren(content);
+  $("hint").hidden=!content||!$("ends").hidden;
 }
 function select(tool){
   mode=tool; ghost=null; hover=-1;
   $("ends").hidden=!tool;
-  $("hint").hidden=!!tool;
   for(const id of ["attach","fork"]) $(id).setAttribute("aria-pressed",String(tool===id));
   canvas.toggleAttribute("data-edit",!!tool);
   canvas.removeAttribute("data-grab");
@@ -1593,7 +1609,6 @@ function showGhost(e){
   ghost=aimAt(e);
   if(drag){
     $("ends").hidden=true;
-    $("hint").hidden=false;
     if(ghost?.type==="link")hint(ghost.handleFirst?"놓으면 포크 날이 옆 사과에 꽂혀요":"놓으면 손잡이가 옆 사과에 꽂혀요");
     else if(!ghost)hint("연결할 수 있는 빈 곳에 놓으세요");
     else if(ghost.type==="attach")hint("놓으면 사과가 연결돼요");
@@ -1663,6 +1678,8 @@ function send(speed,lift){
 }
 
 function push(offset=0,depthOffset=0,at=0){
+  const firstPress=!tipDismissed;
+  dismissTip();
   if(!motion.free?.held)stand();
   select("");
   if(!supported()){
@@ -1675,7 +1692,7 @@ function push(offset=0,depthOffset=0,at=0){
   motion.press.at=at;
   motion.press.startedAt=then;
   updateCharge(then);
-  hint("길게 누를수록 더 높이 튀어요");
+  if(firstPress)hint("길게 누를수록 더 높이 튀어요");
   schedule();
 }
 function updateCharge(now){
@@ -1843,7 +1860,7 @@ window.addEventListener("keydown",e=>{
     return;
   }
   if(drag)return;
-  if(e.code==="Space"&&e.target.closest("#modes button, #dock .camera"))return;
+  if(e.code==="Space"&&e.target.closest("#modes button, #dock .camera, #hint button"))return;
   if(cameraMode){
     if(e.code.startsWith("Arrow")&&!e.metaKey&&!e.ctrlKey){
       e.preventDefault();
