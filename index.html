@@ -523,6 +523,7 @@ export function carry(body,m,distance,height,lane){
 export function launch(m,speed,lift){
   const t=m.free;
   t.held=false;
+  t.reboundLimit=lift>0||!m.contact?Infinity:0;
   t.vx=speed;
   t.omega=speed/(lift>0?t.radius*.86:Math.max(.97,-m.y));
   // Repeated catches may add height to an already airborne build. Spend only
@@ -546,20 +547,28 @@ function tumble(body,m,lane){
   m.y+=m.v*step;
   turnRig(t,t.omega*step);
   const depth=support(body,m);
+  const landing=!m.contact;
   m.contact=depth>=-.0001;
   if(!m.contact){m.quiet=0;return 0}
   m.y-=depth;
-  let impact=0;
+  // Reserve one vertical rebound for the entire build. Each touching fork
+  // can turn it using the remaining momentum without absorbing that rebound.
+  const fall=landing?Math.min(m.v,t.reboundLimit):0;
+  const rebound=fall>2?fall*.66:0;
+  const straight=t.omega===0 && t.vx===0;
+  let impact=rebound?m.v:0,left=Infinity,right=-Infinity;
+  m.v-=rebound;
   // Resolve normal and friction impulses at each touching point. A fork
   // catching the tabletop turns the entire build about its centre of mass.
   function contact(p,pad,restitution){
     const q=pose(p,m);
     if(q.y+pad<-.002)return;
     const arm=(q.x-t.x)*t.dx+(q.z-t.z)*t.dz;
+    left=Math.min(left,arm);right=Math.max(right,arm);
     const speed=m.v+t.omega*arm;
     if(speed<=0)return;
-    impact=Math.max(impact,speed);
-    const impulse=(1+(speed>1.15?restitution:0))*speed/(1+arm*arm/t.inertia);
+    impact=Math.max(impact,speed+rebound);
+    const impulse=(1+(!rebound&&speed>1.15?restitution:0))*speed/(1+arm*arm/t.inertia);
     m.v-=impulse;
     t.omega-=arm*impulse/t.inertia;
     const h=-m.y,slip=t.vx-t.omega*h;
@@ -570,6 +579,12 @@ function tumble(body,m,lane){
   for(let pass=0;pass<3;pass++){
     for(const p of body.feet)contact(p,0,pass?0:.59);
     for(const p of body.fruit)contact(p,.97,pass?0:.49);
+  }
+  if(rebound){
+    // Balanced feet landing together should not spin from contact order.
+    if(straight && left<=0 && right>=0)t.vx=t.omega=0;
+    m.v=Math.min(m.v,-rebound);
+    t.reboundLimit=rebound;
   }
   const drag=Math.max(0,1-step*(.86+2.8/Math.max(.1,Math.hypot(t.vx,t.omega*t.radius))));
   t.vx*=drag;t.omega*=drag;
