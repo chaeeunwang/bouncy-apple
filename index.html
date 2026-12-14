@@ -455,9 +455,14 @@ export function pressDown(body,motion,offset=0,depthOffset=0) {
   if(!motion.contact && motion.y < -body.bottom-.28) motion.v=Math.max(motion.v,6);
   motion.press={t:0,held:true,offset,depthOffset,depth:0,from:motion.y,
     angle:motion.angle,tilt:motion.tilt};
+  if(motion.free){
+    motion.press.clearance=Math.max(0,-.97-Math.max(...body.fruit.map(p=>pose(p,motion).y)));
+  }
 }
 export function release(motion) {
-  if(motion.press) motion.press.held=false;
+  if(!motion.press)return;
+  if(motion.free)motion.press.elapsed??=motion.press.t;
+  motion.press.held=false;
 }
 
 function fruitPenetration(body,m) {
@@ -527,6 +532,7 @@ export function carry(body,m,distance,height,lane){
 
 export function launch(m,speed,lift){
   const t=m.free;
+  if(m.press)m.y=m.press.from;
   m.press=null;
   t.held=false;
   t.reboundLimit=lift>0||!m.contact?Infinity:0;
@@ -604,19 +610,8 @@ export function advance(body,motion,maxLift=fullLift,lane=7) {
   const s=motion, mass=body.fruit.length;
   if(s.asleep)return 0;
   const hold=s.press;
-  if(s.free){
-    if(!hold)return tumble(body,s,lane);
-    // The original spring supports may now point sideways or up. Keep the
-    // current basis and launch vertically from the actual contact pose.
-    hold.t+=step;
-    if(!hold.held){
-      const room=Math.max(0,s.free.ceiling+s.y);
-      const lift=pressLift(charge(hold),Math.min(maxLift,room));
-      launch(s,0,Math.sqrt(2*bounceGravity*lift));
-    }
-    return 0;
-  }
-  if(hold && (s.contact || s.y>=-body.bottom-.28)) {
+  if(s.free && !hold)return tumble(body,s,lane);
+  if(hold && (s.free || s.contact || s.y>=-body.bottom-.28)) {
     if(!hold.t)hold.from=s.y;
     hold.t+=step;
     const target=Math.min(1,hold.t/.098);
@@ -625,6 +620,20 @@ export function advance(body,motion,maxLift=fullLift,lane=7) {
     s.lift=pressLift(amount,maxLift);
     const power=.195+.34*amount+hold.depth;
     const compression=Math.min(.74,power*Math.sqrt(mass));
+    if(s.free){
+      // Forks can flex through the available gap. Once fruit touches the
+      // table, limit the remaining travel to the fruit's own compression.
+      const squash=.16+.12*amount+.08*hold.depth;
+      const travel=Math.min(compression,hold.clearance+squash);
+      if(!hold.held && target===1)hold.recovery=Math.min(1,(hold.recovery??0)+step/.05);
+      const down=Math.sin(target*Math.PI/2)*Math.cos((hold.recovery??0)*Math.PI/2);
+      s.y=hold.from+travel*down;
+      if(hold.recovery===1){
+        const room=Math.max(0,s.free.ceiling+hold.from);
+        launch(s,0,Math.sqrt(2*bounceGravity*Math.min(s.lift,room)));
+      }
+      return 0;
+    }
     const lean=target*Math.min(.095,s.cap)/Math.max(1,Math.hypot(hold.offset,hold.depthOffset));
     s.angle=hold.angle*(1-target)+lean*hold.offset;
     s.tilt=hold.tilt*(1-target)+lean*hold.depthOffset;
@@ -1228,6 +1237,7 @@ export function makeStage(canvas){
     obj.visible=true;obj.position.set(p.x,.004,p.z);
     obj.scale.setScalar(r*2);obj.material.opacity=opacity;
   }
+  const squashMatrix=new THREE.Matrix4();
   function apple(color,pos,index,preview=false,size=1){
     let obj=fruits[fruitCount];
     if(!obj || obj.userData.color!==color || obj.userData.preview!==preview){
@@ -1245,6 +1255,7 @@ export function makeStage(canvas){
     obj.visible=true;obj.position.copy(pos);obj.scale.setScalar(size);
     obj.quaternion.copy(orientation);
     obj.rotateY(index*2.23);
+    obj.matrixAutoUpdate=true;
     if(!preview){
       const h=Math.max(0,pos.y-.94);
       spot(pos,1.35+h*.38,.88/(1+.8*h));
@@ -1305,7 +1316,14 @@ export function makeStage(canvas){
     ballMark.visible=false;
     const points=body.fruit.map((p,i)=>{
       const at=worldPoint(pose(p,m));
-      apple(p.color,at,i);
+      const fruit=apple(p.color,at,i);
+      if(m.free && m.press && at.y<.97){
+        // Keep volume constant and compress along world Y even on a sideways apple.
+        const height=at.y/.97,width=1/Math.sqrt(height);
+        fruit.matrixAutoUpdate=false;
+        fruit.updateMatrix();
+        fruit.matrix.premultiply(squashMatrix.makeScale(width,height,width)).setPosition(at);
+      }
       return at;
     });
     shadeForks(points);
