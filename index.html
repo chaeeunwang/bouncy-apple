@@ -423,6 +423,10 @@ export function charge(hold) {
   return Math.min(1,(hold.elapsed??hold.t)/1.2);
 }
 
+function pressLift(amount,maxLift){
+  return Math.min(maxLift,.42+(fullLift-.42)*amount*(.6+.4*amount));
+}
+
 // The table normal is -Y. Roll and pitch move a point toward the table
 // for a positive X and positive Z lever respectively.
 export function pose(p,m) {
@@ -502,6 +506,7 @@ export function grab(body,m,yaw,ceiling=Infinity){
 }
 
 function slide(t,move,lane){
+  if(!move)return 0;
   const before=t.x*t.dx+t.z*t.dz;
   const after=Math.max(-lane,Math.min(lane,before+move));
   const delta=after-before;
@@ -522,6 +527,7 @@ export function carry(body,m,distance,height,lane){
 
 export function launch(m,speed,lift){
   const t=m.free;
+  m.press=null;
   t.held=false;
   t.reboundLimit=lift>0||!m.contact?Infinity:0;
   t.vx=speed;
@@ -597,15 +603,26 @@ function tumble(body,m,lane){
 export function advance(body,motion,maxLift=fullLift,lane=7) {
   const s=motion, mass=body.fruit.length;
   if(s.asleep)return 0;
-  if(s.free)return tumble(body,s,lane);
   const hold=s.press;
+  if(s.free){
+    if(!hold)return tumble(body,s,lane);
+    // The original spring supports may now point sideways or up. Keep the
+    // current basis and launch vertically from the actual contact pose.
+    hold.t+=step;
+    if(!hold.held){
+      const room=Math.max(0,s.free.ceiling+s.y);
+      const lift=pressLift(charge(hold),Math.min(maxLift,room));
+      launch(s,0,Math.sqrt(2*bounceGravity*lift));
+    }
+    return 0;
+  }
   if(hold && (s.contact || s.y>=-body.bottom-.28)) {
     if(!hold.t)hold.from=s.y;
     hold.t+=step;
     const target=Math.min(1,hold.t/.098);
     const amount=charge(hold);
     // Limit spring energy by the press, independently of the camera or the number of legs.
-    s.lift=Math.min(maxLift,.42+(fullLift-.42)*amount*(.6+.4*amount));
+    s.lift=pressLift(amount,maxLift);
     const power=.195+.34*amount+hold.depth;
     const compression=Math.min(.74,power*Math.sqrt(mass));
     const lean=target*Math.min(.095,s.cap)/Math.max(1,Math.hypot(hold.offset,hold.depthOffset));
@@ -1463,7 +1480,7 @@ function frame(now){
     meter.style.top=Math.max(20,y-10)+"px";
     meter.style.setProperty("--charge",charge(hold));
   }
-  if(hold?.held || (!motion.asleep && !motion.free?.held) || turn)schedule();
+  if(hold || (!motion.asleep && !motion.free?.held) || turn)schedule();
 }
 function fit(){look(yaw)}
 function look(angle){
@@ -1493,6 +1510,7 @@ $("tines").onclick=()=>firstEnd(false);
 $("grip").onclick=()=>firstEnd(true);
 new ResizeObserver(fit).observe(stage);
 function supported(){
+  if(motion.free)return body.feet.length>0;
   return body.bottom-Math.max(...body.fruit.map(p=>p.y+.94))>=.1;
 }
 const tipKey="bouncy.appleTipDismissed.v1";
@@ -1695,12 +1713,12 @@ function send(speed,lift){
 function push(offset=0,depthOffset=0,at=0){
   const firstPress=!tipDismissed;
   dismissTip();
-  if(!motion.free?.held)stand();
   select("");
   if(!supported()){
     hint("포크 끝이 식탁에 닿도록 아래로 꽂아 보세요");
     play("press",.72);return;
   }
+  if(motion.free)takeHold();
   play("press",.90);
   pressDown(body,motion,Math.max(-1,Math.min(1,offset)),Math.max(-1,Math.min(1,depthOffset)));
   then=performance.now();
@@ -1720,13 +1738,6 @@ function updateCharge(now){
 function letGo(){
   if(motion.press?.held){
     updateCharge(performance.now());
-    // Keep a rolled build under the pointer until we know this wasn't another swipe.
-    if(motion.free){
-      const elapsed=motion.press.elapsed;
-      stand();
-      pressDown(body,motion);
-      motion.press.elapsed=elapsed;
-    }
     release(motion);
     hint();
   }
@@ -1755,15 +1766,12 @@ function begin(e,kind){
     drag.start=e.timeStamp;
     drag.scale=view.r;
     drag.threshold=kind==="surface"?9:Math.min(22,Math.max(12,view.r*.19));
-    if(contact && motion.free){
-      const resting=motion.asleep && supported();
+    if(contact && motion.free && (!motion.asleep || !supported())){
       takeHold();
-      if(!resting){
-        drag.kind="carry";
-        play("press",.65);
-        swipe(e);
-        return;
-      }
+      drag.kind="carry";
+      play("press",.65);
+      swipe(e);
+      return;
     }
   }
   if(kind==="push"){
@@ -1831,8 +1839,8 @@ function finish(e){
   else {select("");hint("비어 있는 방향으로 다시 놓아 보세요")}
 }
 function cancel(){
-  if(motion.free?.held)stand();
-  if(motion.press)motion=atRest(body);
+  if(motion.free?.held)launch(motion,0,0);
+  else if(motion.press)motion=atRest(body);
   silenceFx();
   drag=null;keyPress=false;letGo();select("");
 }
