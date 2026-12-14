@@ -455,9 +455,7 @@ export function pressDown(body,motion,offset=0,depthOffset=0) {
   if(!motion.contact && motion.y < -body.bottom-.28) motion.v=Math.max(motion.v,6);
   motion.press={t:0,held:true,offset,depthOffset,depth:0,from:motion.y,
     angle:motion.angle,tilt:motion.tilt};
-  if(motion.free){
-    motion.press.clearance=Math.max(0,-.97-Math.max(...body.fruit.map(p=>pose(p,motion).y)));
-  }
+  if(motion.free)motion.press.clearance=fruitClearance(body,motion);
 }
 export function release(motion) {
   if(!motion.press)return;
@@ -469,6 +467,10 @@ function fruitPenetration(body,m) {
   let depth=0;
   for(const p of body.fruit)depth=Math.max(depth,pose(p,m).y+.94);
   return depth;
+}
+
+function fruitClearance(body,m){
+  return Math.max(0,-.97-Math.max(...body.fruit.map(p=>pose(p,m).y)));
 }
 
 // Free play uses an orthonormal basis so successive throws can roll around
@@ -555,6 +557,15 @@ function tumble(body,m,lane){
   if(Math.abs(travel-move)>1e-6){
     t.vx*=-.52;t.omega*=-.46;
   }
+  // Keep the solved launch velocity while the legs load and unload. Sliding
+  // continues along the table, but the next flight starts at full extension.
+  if(t.flex){
+    const flex=t.flex;
+    flex.time+=step;
+    if(flex.time>=flex.duration)t.flex=null;
+    else flex.depth=flex.peak*Math.sin(Math.PI*flex.time/flex.duration);
+    return 0;
+  }
   m.v+=bounceGravity*step;
   m.y+=m.v*step;
   turnRig(t,t.omega*step);
@@ -568,6 +579,8 @@ function tumble(body,m,lane){
   const fall=landing?Math.min(m.v,t.reboundLimit):0;
   const rebound=fall>2?fall*.66:0;
   const straight=t.omega===0 && t.vx===0;
+  const incoming=m.v,spin=t.omega;
+  let forkSpeed=0;
   let impact=rebound?m.v:0,left=Infinity,right=-Infinity;
   m.v-=rebound;
   // Resolve normal and friction impulses at each touching point. A fork
@@ -576,6 +589,7 @@ function tumble(body,m,lane){
     const q=pose(p,m);
     if(q.y+pad<-.002)return;
     const arm=(q.x-t.x)*t.dx+(q.z-t.z)*t.dz;
+    if(landing && pad===0)forkSpeed=Math.max(forkSpeed,incoming+spin*arm);
     left=Math.min(left,arm);right=Math.max(right,arm);
     const speed=m.v+t.omega*arm;
     if(speed<=0)return;
@@ -597,6 +611,10 @@ function tumble(body,m,lane){
     if(straight && left<=0 && right>=0)t.vx=t.omega=0;
     m.v=Math.min(m.v,-rebound);
     t.reboundLimit=rebound;
+  }
+  if(t.reboundLimit>0 && forkSpeed>1.2 && m.v<-.65){
+    const peak=Math.min(.48,forkSpeed*.025);
+    t.flex={time:0,depth:0,peak,clearance:fruitClearance(body,m),duration:.055+.065*peak};
   }
   const drag=Math.max(0,1-step*(.86+2.8/Math.max(.1,Math.hypot(t.vx,t.omega*t.radius))));
   t.vx*=drag;t.omega*=drag;
@@ -852,7 +870,7 @@ export function silenceFx(){
 
 
 
-const length = 3.25, maxBend = .32;
+const length = 3.25, maxBend = .43;
 const plastic = new THREE.MeshStandardMaterial({color:0xeff3fa, roughness:.32, metalness:0});
 
 // Occlusion follows the actual insertion depth, including a handle-first
@@ -1305,6 +1323,8 @@ export function makeStage(canvas){
     return pixels(above.add(fruits[at].position));
   }
   function show(body,m,ghost,hover=-1,small=false){
+    const flex=m.free?.flex;
+    const travel=flex?Math.min(flex.depth,flex.clearance):0;
     lightRig.position.set(m.free?.x??0,0,m.free?.z??0);
     if(m.free){
       const [x,y,z]=m.free.axes.map(worldPoint);
@@ -1316,6 +1336,7 @@ export function makeStage(canvas){
     ballMark.visible=false;
     const points=body.fruit.map((p,i)=>{
       const at=worldPoint(pose(p,m));
+      at.y-=travel;
       const fruit=apple(p.color,at,i);
       if(m.free && m.press && at.y<.97){
         // Keep volume constant and compress along world Y even on a sideways apple.
@@ -1332,6 +1353,9 @@ export function makeStage(canvas){
     body.feet.forEach((f,id)=>{
       if(ghost?.id===id && ghost.type!=="attach")return;
       const root=points[f.at],end=worldPoint(pose(f,m));
+      // A fruit may stop the body's descent before a loaded leg straightens.
+      const load=flex && end.y<=.002?flex.depth:0;
+      end.y-=travel;
       const push=Math.max(0,-end.y);
       const axis=end.clone().sub(root).normalize();
       if(push>0){
@@ -1341,7 +1365,9 @@ export function makeStage(canvas){
       const h=Math.max(end.y,0);
       end.y+=f.handleFirst?.055:.018;
       const start=root.clone().lerp(end,.72/root.distanceTo(end));
-      utensil(start,end,f.handleFirst,push*.59,{id,tip:end,start});
+      const compression=Math.max(load,push);
+      const bend=1.5*compression/(1+compression);
+      utensil(start,end,f.handleFirst,bend,{id,tip:end,start});
       if(h<2)spot(end,.36+.3*h,.98/(1+h*7));
       if(id===hover&&!ghost){ballMark.visible=true;ballMark.position.copy(end)}
     });
