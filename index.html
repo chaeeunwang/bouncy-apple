@@ -444,12 +444,15 @@ export function pose(p,m) {
 export function atRest(body) {
   const reach=Math.max(1,...body.fruit.map(p=>Math.hypot(p.x,p.z??0)+1),
     ...body.feet.map(f=>Math.hypot(f.x,f.z??0)));
-  return {
+  const m={
     y:-body.bottom, v:0, angle:0, spin:0, tilt:0, tiltSpeed:0,
-    cap:Math.min(.43,1.15/reach), press:null, asleep:true, quiet:0, contact:true
+    cap:Math.min(.43,1.15/reach), press:null, quiet:0, contact:true
   };
+  settle(body,m);
+  return m;
 }
 export function pressDown(body,motion,offset=0,depthOffset=0) {
+  motion.tip=null;
   motion.asleep=false;
   motion.quiet=0;
   if(!motion.contact && motion.y < -body.bottom-.28) motion.v=Math.max(motion.v,6);
@@ -475,12 +478,12 @@ function fruitClearance(body,m){
 
 // Free play uses an orthonormal basis so successive throws can roll around
 // different axes without losing the orientation of the previous landing.
-function turnRig(t,angle){
+function turnRig(t,angle,dx=t.dx,dz=t.dz){
   const c=Math.cos(angle),s=Math.sin(angle);
   for(const p of t.axes){
-    const u=p.x*t.dx+p.z*t.dz;
+    const u=p.x*dx+p.z*dz;
     const change=u*(c-1)-p.y*s;
-    p.x+=t.dx*change;p.z+=t.dz*change;
+    p.x+=dx*change;p.z+=dz*change;
     p.y=p.y*c+u*s;
   }
 }
@@ -490,6 +493,91 @@ function support(body,m){
   for(const p of body.fruit)lowest=Math.max(lowest,pose(p,m).y+.97);
   for(const p of body.feet)lowest=Math.max(lowest,pose(p,m).y);
   return lowest;
+}
+
+// viewFor centres the assembly on the equally weighted apples. A resting
+// support must surround that origin on the table, independent of camera yaw.
+function downhill(body,m){
+  const pad=m.free ? .97 : .94, margin=.003;
+  const feet=body.feet.map(p=>pose(p,m));
+  const fruit=body.fruit.map(p=>pose(p,m));
+  for(const q of fruit)q.y+=pad;
+  if(fruit.every(q=>q.y>=-margin))return null;
+  const parts=feet.concat(fruit);
+  for(const q of parts){q.x-=m.free?.x??0;q.z-=m.free?.z??0}
+  // A nearly level row of fruit must roll the last fraction onto its far
+  // end before the middle apple can count as a pivot.
+  const tolerance=Math.min(margin,(-m.y-pad)*.5);
+  const contacts=parts.filter(q=>q.y>=-tolerance).sort((a,b)=>a.x-b.x||a.z-b.z);
+  if(!contacts.length)return null;
+
+  // Monotone hull in XZ. A line has two opposite edges and a single
+  // contact is its own pivot. Neither can prop up an elevated mass.
+  function half(points){
+    const chain=[];
+    for(const p of points){
+      while(chain.length>=2){
+        const a=chain.at(-2),b=chain.at(-1);
+        if((b.x-a.x)*(p.z-a.z)>(b.z-a.z)*(p.x-a.x))break;
+        chain.pop();
+      }
+      chain.push(p);
+    }
+    chain.pop();
+    return chain;
+  }
+  const hull=contacts.length<3?contacts:half(contacts).concat(half(contacts.reverse()));
+  let pivot=null;
+  for(let i=0;i<hull.length;i++){
+    const a=hull[i],b=hull[(i+1)%hull.length];
+    const x=b.x-a.x,z=b.z-a.z,len=Math.hypot(x,z);
+    if(a.x*b.z-a.z*b.x>1e-7*len)continue;
+    const t=len?Math.max(0,Math.min(1,-(a.x*x+a.z*z)/(len*len))):0;
+    const u=-a.x-x*t,v=-a.z-z*t,arm=Math.hypot(u,v);
+    if(pivot && arm>=pivot.arm)continue;
+    // Break perfect symmetry on a vertical point or the edge of a base.
+    pivot=arm>1e-7?{dx:u/arm,dz:v/arm,arm}:
+      {dx:len?z/len:1,dz:len?-x/len:0,arm:0};
+  }
+  if(!pivot)return null;
+  // Stop the rotation at the next contact, including on long overhangs.
+  let limit=Infinity;
+  for(const p of parts){
+    const rate=p.x*pivot.dx+p.z*pivot.dz+pivot.arm;
+    if(p.y< -tolerance && rate>0)limit=Math.min(limit,-p.y/rate);
+  }
+  return {...pivot,limit};
+}
+
+function settle(body,m){
+  m.v=m.spin=m.tiltSpeed=0;
+  if(m.free)m.free.vx=m.free.omega=0;
+  m.tip=downhill(body,m);
+  m.asleep=!m.tip;
+}
+
+function topple(body,m,lane){
+  const {dx,dz,arm,limit,speed=.18}=m.tip;
+  if(!m.free){
+    grab(body,m,0);
+    launch(m,0,0);
+  }
+  const t=m.free,h=-m.y;
+  const accel=bounceGravity*arm/(t.inertia+h*h+arm*arm);
+  const omega=Math.min(4.5,speed+accel*step);
+  const angle=Math.min(limit,omega*step);
+  const shift=h*Math.sin(angle)-arm*(1-Math.cos(angle));
+  turnRig(t,angle,dx,dz);
+  t.x+=dx*shift;
+  t.z+=dz*shift;
+  const edge=Math.max(1,Math.hypot(t.x,t.z)/lane);
+  t.x/=edge;t.z/=edge;
+  m.y-=support(body,m);
+  const next=downhill(body,m);
+  if(next)next.speed=Math.max(.01,omega*(dx*next.dx+dz*next.dz));
+  m.tip=next;
+  m.asleep=!next;
+  return next?0:omega*h;
 }
 
 export function buildRadius(body){
@@ -505,7 +593,7 @@ export function grab(body,m,yaw,ceiling=Infinity){
   m.free={axes,radius,ceiling,x,z,dx,dz,held:true,vx:0,omega:0,
     inertia:(body.inertia+.28*body.feet.length)/body.fruit.length,
     distance:0,carry:0};
-  m.press=null;m.asleep=false;m.quiet=0;m.v=0;
+  m.press=null;m.tip=null;m.asleep=false;m.quiet=0;m.v=0;
   const gap=-support(body,m);
   if(gap<0)m.y+=gap;
   m.free.carry=Math.max(0,gap);
@@ -579,9 +667,14 @@ function tumble(body,m,lane){
   const fall=landing?Math.min(m.v,t.reboundLimit):0;
   const rebound=fall>2?fall*.66:0;
   const straight=t.omega===0 && t.vx===0;
+  const imbalance=straight && rebound && downhill(body,m);
+  if(imbalance){
+    t.dx=imbalance.dx;
+    t.dz=imbalance.dz;
+  }
   const incoming=m.v,spin=t.omega;
   let forkSpeed=0;
-  let impact=rebound?m.v:0,left=Infinity,right=-Infinity;
+  let impact=rebound?m.v:0;
   m.v-=rebound;
   // Resolve normal and friction impulses at each touching point. A fork
   // catching the tabletop turns the entire build about its centre of mass.
@@ -590,7 +683,6 @@ function tumble(body,m,lane){
     if(q.y+pad<-.002)return;
     const arm=(q.x-t.x)*t.dx+(q.z-t.z)*t.dz;
     if(landing && pad===0)forkSpeed=Math.max(forkSpeed,incoming+spin*arm);
-    left=Math.min(left,arm);right=Math.max(right,arm);
     const speed=m.v+t.omega*arm;
     if(speed<=0)return;
     impact=Math.max(impact,speed+rebound);
@@ -608,7 +700,8 @@ function tumble(body,m,lane){
   }
   if(rebound){
     // Balanced feet landing together should not spin from contact order.
-    if(straight && left<=0 && right>=0)t.vx=t.omega=0;
+    if(straight && !imbalance)t.vx=t.omega=0;
+    if(imbalance && !imbalance.arm)t.omega=.18;
     m.v=Math.min(m.v,-rebound);
     t.reboundLimit=rebound;
   }
@@ -620,13 +713,14 @@ function tumble(body,m,lane){
   t.vx*=drag;t.omega*=drag;
   if(Math.abs(m.v)<.38 && Math.abs(t.vx)<.24 && Math.abs(t.omega)*t.radius<.38)m.quiet+=step;
   else m.quiet=0;
-  if(m.quiet>.18){m.v=t.vx=t.omega=0;m.asleep=true}
+  if(m.quiet>.18)settle(body,m);
   return impact;
 }
 
 export function advance(body,motion,maxLift=fullLift,lane=7) {
   const s=motion, mass=body.fruit.length;
   if(s.asleep)return 0;
+  if(s.tip)return topple(body,s,lane);
   const hold=s.press;
   if(s.free && !hold)return tumble(body,s,lane);
   if(hold && (s.free || s.contact || s.y>=-body.bottom-.28)) {
@@ -724,7 +818,7 @@ export function advance(body,motion,maxLift=fullLift,lane=7) {
   }
   if(s.contact && Math.abs(s.v)<.21 && Math.hypot(s.spin,s.tiltSpeed)<.13)s.quiet+=step;
   else s.quiet=0;
-  if(s.quiet>.23 && !s.press){s.asleep=true;s.v=s.spin=s.tiltSpeed=0}
+  if(s.quiet>.23 && !s.press)settle(body,s);
   return impact;
 }
 
@@ -1366,7 +1460,7 @@ export function makeStage(canvas){
       if(ghost.type==="link"){
         join(a,points[ghost.to],ghost.handleFirst,null,true);
       }else{
-        const v=worldPoint(ghost.dir);
+        const v=worldPoint(ghost.dir).applyQuaternion(orientation);
         const isApple=ghost.type==="attach";
         const end=a.clone().addScaledVector(v,isApple?3.68:3.94);
         // Keep an underside placement visible above the controls until the camera refits.
@@ -1418,12 +1512,13 @@ export function makeStage(canvas){
   }
   function direction(hit,at,x,y){
     const root=fruits[at].position;
-    if(hit.at===at && hit.point)return gamePoint(hit.point.clone().sub(root).normalize());
+    const local=v=>gamePoint(v.applyQuaternion(orientation.clone().invert()));
+    if(hit.at===at && hit.point)return local(hit.point.clone().sub(root).normalize());
     const q=pixels(root);
     const dx=x-q.x,dy=y-q.y;
-    if(Math.abs(dx)<Math.abs(dy)*.11 && cam.position.y<cam.position.length()*.64)return {x:0,y:Math.sign(dy),z:0};
+    if(Math.abs(dx)<Math.abs(dy)*.11 && cam.position.y<cam.position.length()*.64)return local(new V(0,-Math.sign(dy),0));
     const vector=new V(dx,-dy,0).applyQuaternion(cam.quaternion).normalize();
-    return gamePoint(vector);
+    return local(vector);
   }
   function thumb(pic,body,yaw,pitch){
     fit(body,pic.width,pic.height,pic.height,yaw,pitch,true);
@@ -1490,7 +1585,9 @@ function frame(now){
     look(turn.from+(turn.to-turn.from)*t*t*(3-2*t));
     if(t===1)turn=null;
   }
-  accum+=Math.min(.05,(now-then)/1000);
+  // Hold the assembly still only while the player aims a new part.
+  if(mode)accum=0;
+  else accum+=Math.min(.05,(now-then)/1000);
   then=now;
   if(motion.press?.held)updateCharge(now);
   let impact=0;
@@ -1505,6 +1602,7 @@ function frame(now){
     play("tap",Math.min(1,(impact/14)**.64));
     lastSound=now;
   }
+  $("stand").hidden=cameraMode||!motion.free;
   scene3d.show(body,motion,ghost,hover);
   const hold=motion.press;
   meter.hidden=!hold?.held || hold.elapsed<.1;
@@ -1514,7 +1612,7 @@ function frame(now){
     meter.style.top=Math.max(20,y-10)+"px";
     meter.style.setProperty("--charge",charge(hold));
   }
-  if(hold || (!motion.asleep && !motion.free?.held) || turn)schedule();
+  if(hold || (!mode && !motion.asleep && !motion.free?.held) || turn)schedule();
 }
 function fit(){look(yaw)}
 function look(angle){
@@ -1789,7 +1887,7 @@ function begin(e,kind){
     if(contact)anchor=at;
     if(mode)kind="place";
     else {
-      if(motion.asleep&&!motion.free){handle=hit.handle;link=hit.link}
+      if(motion.asleep){handle=hit.handle;link=hit.link}
       kind=handle>=0?"move":link>=0?"unlink":contact?"push":"surface";
     }
   }else if(kind!=="orbit" && !enterTool(kind))return;
@@ -1821,8 +1919,8 @@ function move(e){
   if(!drag){
     if(e.target!==canvas || !loaded || panel.open || cameraMode)return;
     if(mode){showGhost(e);return}
-    const hit=pick(e),id=motion.asleep&&!motion.free?hit.handle:-1;
-    canvas.toggleAttribute("data-fruit",!!hit.point || (!motion.free && hit.link>=0));
+    const hit=pick(e),id=motion.asleep?hit.handle:-1;
+    canvas.toggleAttribute("data-fruit",!!hit.point || (motion.asleep && hit.link>=0));
     if(id!==hover){hover=id;canvas.toggleAttribute("data-grab",id>=0);schedule()}
     return;
   }
