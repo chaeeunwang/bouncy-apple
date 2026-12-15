@@ -418,6 +418,7 @@ export function viewFor(state, player) {
 export const step = 1/240;
 const bounceGravity = 34;
 const fullLift = 4.2;
+const contactEpsilon = 1e-6;
 
 export function charge(hold) {
   return Math.min(1,(hold.elapsed??hold.t)/1.2);
@@ -475,7 +476,7 @@ export function pressDown(body,motion,offset=0,depthOffset=0) {
   motion.press={t:0,held:true,offset,depthOffset,depth:0,from:motion.y,
     angle:motion.angle,tilt:motion.tilt};
   const gap=-support(body,motion);
-  if(gap>1e-6){
+  if(gap>contactEpsilon){
     motion.press.drop=gap;
     motion.contact=false;
     motion.v=Math.max(26,gap/.14);
@@ -622,7 +623,9 @@ export function grab(body,m,yaw,ceiling=Infinity){
   const gap=-support(body,m);
   if(gap<0)m.y+=gap;
   m.free.carry=Math.max(0,gap);
-  m.contact=gap<=.01;
+  // afterEdit can put a touching build to sleep immediately. A near miss
+  // must still fall to the table before balance is evaluated.
+  m.contact=gap<=contactEpsilon;
 }
 
 function slide(t,move,lane){
@@ -642,7 +645,7 @@ export function carry(body,m,distance,height,lane){
   const gap=Math.min(t.radius+2,Math.max(0,t.carry+height));
   const floor=m.y-support(body,m);
   m.y=Math.max(-t.ceiling,floor-gap);
-  m.contact=floor-m.y<.01;
+  m.contact=floor-m.y<=contactEpsilon;
 }
 
 export function launch(m,speed,lift){
