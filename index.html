@@ -639,13 +639,11 @@ export function advance(body,motion,maxLift=fullLift,lane=7) {
     const power=.195+.34*amount+hold.depth;
     const compression=Math.min(.74,power*Math.sqrt(mass));
     if(s.free){
-      // Forks can flex through the available gap. Once fruit touches the
-      // table, limit the remaining travel to the fruit's own compression.
-      const squash=.16+.12*amount+.08*hold.depth;
-      const travel=Math.min(compression,hold.clearance+squash);
       if(!hold.held && target===1)hold.recovery=Math.min(1,(hold.recovery??0)+step/.05);
       const down=Math.sin(target*Math.PI/2)*Math.cos((hold.recovery??0)*Math.PI/2);
-      s.y=hold.from+travel*down;
+      // The legs can still flex once the rigid fruit reaches the table.
+      hold.forkLoad=compression*down;
+      s.y=hold.from+Math.min(hold.forkLoad,hold.clearance);
       if(hold.recovery===1){
         const room=Math.max(0,s.free.ceiling+hold.from);
         launch(s,0,Math.sqrt(2*bounceGravity*Math.min(s.lift,room)));
@@ -1255,7 +1253,6 @@ export function makeStage(canvas){
     obj.visible=true;obj.position.set(p.x,.004,p.z);
     obj.scale.setScalar(r*2);obj.material.opacity=opacity;
   }
-  const squashMatrix=new THREE.Matrix4();
   function apple(color,pos,index,preview=false,size=1){
     let obj=fruits[fruitCount];
     if(!obj || obj.userData.color!==color || obj.userData.preview!==preview){
@@ -1273,12 +1270,10 @@ export function makeStage(canvas){
     obj.visible=true;obj.position.copy(pos);obj.scale.setScalar(size);
     obj.quaternion.copy(orientation);
     obj.rotateY(index*2.23);
-    obj.matrixAutoUpdate=true;
     if(!preview){
       const h=Math.max(0,pos.y-.94);
       spot(pos,1.35+h*.38,.88/(1+.8*h));
     }
-    return obj;
   }
   const up=new V(),forward=new V(),orientation=new THREE.Quaternion();
   function utensil(start,end,handleFirst,deflect,meta,preview=false){
@@ -1325,6 +1320,8 @@ export function makeStage(canvas){
   function show(body,m,ghost,hover=-1,small=false){
     const flex=m.free?.flex;
     const travel=flex?Math.min(flex.depth,flex.clearance):0;
+    const forkLoad=flex?.depth??m.press?.forkLoad??0;
+    const pressedDistance=m.free && m.press?m.y-m.press.from:0;
     lightRig.position.set(m.free?.x??0,0,m.free?.z??0);
     if(m.free){
       const [x,y,z]=m.free.axes.map(worldPoint);
@@ -1337,14 +1334,7 @@ export function makeStage(canvas){
     const points=body.fruit.map((p,i)=>{
       const at=worldPoint(pose(p,m));
       at.y-=travel;
-      const fruit=apple(p.color,at,i);
-      if(m.free && m.press && at.y<.97){
-        // Keep volume constant and compress along world Y even on a sideways apple.
-        const height=at.y/.97,width=1/Math.sqrt(height);
-        fruit.matrixAutoUpdate=false;
-        fruit.updateMatrix();
-        fruit.matrix.premultiply(squashMatrix.makeScale(width,height,width)).setPosition(at);
-      }
+      apple(p.color,at,i);
       return at;
     });
     shadeForks(points);
@@ -1353,8 +1343,8 @@ export function makeStage(canvas){
     body.feet.forEach((f,id)=>{
       if(ghost?.id===id && ghost.type!=="attach")return;
       const root=points[f.at],end=worldPoint(pose(f,m));
-      // A fruit may stop the body's descent before a loaded leg straightens.
-      const load=flex && end.y<=.002?flex.depth:0;
+      // Only the legs that were supporting the build receive the full load.
+      const load=end.y+pressedDistance<=.002?forkLoad:0;
       end.y-=travel;
       const push=Math.max(0,-end.y);
       const axis=end.clone().sub(root).normalize();
