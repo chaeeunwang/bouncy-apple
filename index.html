@@ -682,7 +682,8 @@ function tumble(body,m,lane){
   // Reserve one vertical rebound for the entire build. Each touching fork
   // can turn it using the remaining momentum without absorbing that rebound.
   const fall=landing?Math.min(m.v,t.reboundLimit):0;
-  const rebound=fall>2?fall*.66:0;
+  // Retain about 62% of the drop height, with the same low-speed cutoff.
+  const rebound=fall>2?fall*.79:0;
   const straight=t.omega===0 && t.vx===0;
   const imbalance=straight && rebound && downhill(body,m);
   if(imbalance){
@@ -778,8 +779,8 @@ export function advance(body,motion,maxLift=fullLift,lane=7) {
   }
 
   let force=0,rollTorque=0,pitchTorque=0,impact=0;
-  // Recover more energy on landing, keeping normal damping for takeoff and settling.
-  const damping=s.v>1.2?3.45-1.85/Math.sqrt(mass):3.45;
+  // Let the forks load on impact. Keep damping on release and when settling.
+  const damping=s.v>1.2?3.45*(1-1/Math.sqrt(mass)):3.45;
   const ca=Math.cos(s.angle);
   for(const f of body.feet) {
     const tip=pose(f,s);
