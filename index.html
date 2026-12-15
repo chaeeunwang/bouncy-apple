@@ -474,14 +474,19 @@ export function pressDown(body,motion,offset=0,depthOffset=0) {
   motion.quiet=0;
   motion.press={t:0,held:true,offset,depthOffset,depth:0,from:motion.y,
     angle:motion.angle,tilt:motion.tilt};
-  if(motion.free || motion.y < -body.bottom){
+  const gap=-support(body,motion);
+  if(gap>1e-6){
+    motion.press.drop=gap;
+    motion.contact=false;
+    motion.v=Math.max(26,gap/.14);
+  }else if(motion.free){
     motion.v=0;
     motion.press.clearance=fruitClearance(body,motion);
   }
 }
 export function release(motion) {
   if(!motion.press)return;
-  if(motion.free)motion.press.elapsed??=motion.press.t;
+  if(motion.free || motion.press.drop)motion.press.elapsed??=motion.press.t;
   motion.press.held=false;
 }
 
@@ -509,7 +514,8 @@ function turnRig(t,angle,dx=t.dx,dz=t.dz){
 
 function support(body,m){
   let lowest=-Infinity;
-  for(const p of body.fruit)lowest=Math.max(lowest,pose(p,m).y+.97);
+  const pad=m.free ? .97 : .94;
+  for(const p of body.fruit)lowest=Math.max(lowest,pose(p,m).y+pad);
   for(const p of body.feet)lowest=Math.max(lowest,pose(p,m).y);
   return lowest;
 }
@@ -744,18 +750,39 @@ export function advance(body,motion,maxLift=fullLift,lane=7) {
   const hold=s.press;
   if(s.free && !hold)return tumble(body,s,lane);
   if(hold) {
-    if(!hold.t)hold.from=s.y;
     hold.t+=step;
-    // A quick release must finish loading before another tap can replace it.
-    const target=hold.held?Math.min(1,hold.t/.098):1;
+    // A short tap may end well before impact. Keep descending until a real
+    // contact is reached, and measure spring travel from that pose.
+    if(hold.drop && !s.contact){
+      s.v+=bounceGravity*step;
+      s.y+=s.v*step;
+      const depth=support(body,s);
+      if(depth<0)return 0;
+      s.y-=depth;
+      s.v=0;s.contact=true;
+      const impact=Math.sqrt(2*bounceGravity*hold.drop);
+      if(!body.feet.some(f=>pose(f,s).y>=-.002)){
+        s.press=null;
+        if(s.free)s.free.held=false;
+        settle(body,s);
+        return impact;
+      }
+      hold.from=s.y;
+      hold.landedAt=hold.t;
+      hold.clearance=fruitClearance(body,s);
+      return impact;
+    }
+    const target=hold.drop?Math.min(1,(hold.t-hold.landedAt)/.022):
+      hold.held?Math.min(1,hold.t/.098):1;
     const amount=charge(hold);
-    // Limit spring energy by the press, independently of the camera or the number of legs.
-    s.lift=pressLift(amount,maxLift);
-    const power=.195+.34*amount+hold.depth;
+    // The fast descent is input-driven. Only the actual drop height adds energy.
+    const drop=hold.drop??0;
+    s.lift=Math.min(maxLift,pressLift(amount,maxLift)+drop*.62);
+    const power=.195+.34*amount+hold.depth+Math.min(.24,drop*.06);
     const compression=Math.min(.74,power*Math.sqrt(mass));
     if(hold.clearance!==undefined){
-      const recoveryTime=(hold.elapsed??hold.t)<.1 ? .02 : .05;
-      if(!hold.held)hold.recovery=Math.min(1,(hold.recovery??0)+step/recoveryTime);
+      const recoveryTime=hold.drop ? .032 : (hold.elapsed??hold.t)<.1 ? .02 : .05;
+      if(!hold.held && target===1)hold.recovery=Math.min(1,(hold.recovery??0)+step/recoveryTime);
       const down=Math.sin(target*Math.PI/2)*Math.cos((hold.recovery??0)*Math.PI/2);
       // The legs can still flex once the rigid fruit reaches the table.
       hold.forkLoad=compression*down;
@@ -767,7 +794,6 @@ export function advance(body,motion,maxLift=fullLift,lane=7) {
         else{
           // Keep upright jumps on their springs. Catching them as a throw
           // would freeze a small lean into the next landing.
-          s.lift+=-body.bottom-hold.from;
           s.y=hold.from;s.v=-speed;s.contact=false;s.press=null;
         }
       }
@@ -1444,7 +1470,7 @@ export function makeStage(canvas){
     const flex=m.free?.flex;
     const travel=flex?Math.min(flex.depth,flex.clearance):0;
     const forkLoad=flex?.depth??m.press?.forkLoad??0;
-    const pressedDistance=m.free && m.press?m.y-m.press.from:0;
+    const pressedDistance=m.press?.forkLoad?m.y-m.press.from:0;
     lightRig.position.set(m.free?.x??0,0,m.free?.z??0);
     if(m.free){
       const [x,y,z]=m.free.axes.map(worldPoint);
@@ -1621,7 +1647,9 @@ function frame(now){
   if(motion.press?.held)updateCharge(now);
   let impact=0;
   while(accum>=step) {
+    const press=motion.press;
     const hit=advance(body,motion,undefined,view.lane);
+    if(press && !motion.press && !hit)play("release",.52+.33*charge(press));
     impact=Math.max(impact,hit);
     accum-=step;
   }
@@ -1909,7 +1937,6 @@ function letGo(pointer){
     const held=motion.press;
     if(pointer && held.elapsed<.2)lastTap={x:pointer.x,y:pointer.y,at:held.at,time:now};
     release(motion);
-    play("release",.52+.33*charge(held));
     hint();
   }
   schedule();
