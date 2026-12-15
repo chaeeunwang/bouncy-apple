@@ -472,10 +472,12 @@ export function pressDown(body,motion,offset=0,depthOffset=0) {
   motion.tip=null;
   motion.asleep=false;
   motion.quiet=0;
-  if(!motion.contact && motion.y < -body.bottom-.28) motion.v=Math.max(motion.v,6);
   motion.press={t:0,held:true,offset,depthOffset,depth:0,from:motion.y,
     angle:motion.angle,tilt:motion.tilt};
-  if(motion.free)motion.press.clearance=fruitClearance(body,motion);
+  if(motion.free || motion.y < -body.bottom){
+    motion.v=0;
+    motion.press.clearance=fruitClearance(body,motion);
+  }
 }
 export function release(motion) {
   if(!motion.press)return;
@@ -741,24 +743,33 @@ export function advance(body,motion,maxLift=fullLift,lane=7) {
   if(s.tip)return topple(body,s,lane);
   const hold=s.press;
   if(s.free && !hold)return tumble(body,s,lane);
-  if(hold && (s.free || s.contact || s.y>=-body.bottom-.28)) {
+  if(hold) {
     if(!hold.t)hold.from=s.y;
     hold.t+=step;
-    const target=Math.min(1,hold.t/.098);
+    // A quick release must finish loading before another tap can replace it.
+    const target=hold.held?Math.min(1,hold.t/.098):1;
     const amount=charge(hold);
     // Limit spring energy by the press, independently of the camera or the number of legs.
     s.lift=pressLift(amount,maxLift);
     const power=.195+.34*amount+hold.depth;
     const compression=Math.min(.74,power*Math.sqrt(mass));
-    if(s.free){
-      if(!hold.held && target===1)hold.recovery=Math.min(1,(hold.recovery??0)+step/.05);
+    if(hold.clearance!==undefined){
+      const recoveryTime=(hold.elapsed??hold.t)<.1 ? .02 : .05;
+      if(!hold.held)hold.recovery=Math.min(1,(hold.recovery??0)+step/recoveryTime);
       const down=Math.sin(target*Math.PI/2)*Math.cos((hold.recovery??0)*Math.PI/2);
       // The legs can still flex once the rigid fruit reaches the table.
       hold.forkLoad=compression*down;
       s.y=hold.from+Math.min(hold.forkLoad,hold.clearance);
       if(hold.recovery===1){
-        const room=Math.max(0,s.free.ceiling+hold.from);
-        launch(s,0,Math.sqrt(2*bounceGravity*Math.min(s.lift,room)));
+        const room=Math.max(0,(s.free?.ceiling??hold.ceiling??Infinity)+hold.from);
+        const speed=Math.sqrt(2*bounceGravity*Math.min(s.lift,room));
+        if(s.free)launch(s,0,speed);
+        else{
+          // Keep upright jumps on their springs. Catching them as a throw
+          // would freeze a small lean into the next landing.
+          s.lift+=-body.bottom-hold.from;
+          s.y=hold.from;s.v=-speed;s.contact=false;s.press=null;
+        }
       }
       return 0;
     }
@@ -770,7 +781,7 @@ export function advance(body,motion,maxLift=fullLift,lane=7) {
     s.y-=fruitPenetration(body,s);
     s.v=s.spin=s.tiltSpeed=0;
     s.contact=true;
-    if(!hold.held && target===1){
+    if(!hold.held){
       // A charged push still gives lift when one angled leg spends most of its force turning the build.
       if(body.feet.some(f=>f.y>=body.bottom-.001))s.v=-Math.sqrt(2*bounceGravity*s.lift*amount*.72);
       s.press=null;
@@ -1592,7 +1603,7 @@ let view,cameraMode=false,mode="",ghost=null,hover=-1,drag=null,keyPress=false,l
 const defaultYaw=-.19,defaultPitch=.31;
 const reducedMotion=matchMedia("(prefers-reduced-motion: reduce)");
 let pitch=defaultPitch,yaw=defaultYaw,turn=null,handleFirst=false;
-let then=0,accum=0,drawRequest=0,lastSound=0;
+let then=0,accum=0,drawRequest=0,lastSound=0,lastTap=null;
 function schedule(){
   if(loaded && !drawRequest)drawRequest=requestAnimationFrame(frame);
 }
@@ -1610,9 +1621,7 @@ function frame(now){
   if(motion.press?.held)updateCharge(now);
   let impact=0;
   while(accum>=step) {
-    const held=motion.press;
     const hit=advance(body,motion,undefined,view.lane);
-    if(held && !motion.press)play("release",.52+.33*charge(held));
     impact=Math.max(impact,hit);
     accum-=step;
   }
@@ -1686,6 +1695,7 @@ function hint(message){
   $("hint").hidden=!content||!$("ends").hidden;
 }
 function select(tool){
+  lastTap=null;
   mode=tool; ghost=null; hover=-1;
   $("ends").hidden=!tool;
   for(const id of ["attach","fork"]) $(id).setAttribute("aria-pressed",String(tool===id));
@@ -1879,6 +1889,7 @@ function push(offset=0,depthOffset=0,at=0){
   pressDown(body,motion,Math.max(-1,Math.min(1,offset)),Math.max(-1,Math.min(1,depthOffset)));
   then=performance.now();
   motion.press.at=at;
+  motion.press.ceiling=view.ceiling;
   motion.press.startedAt=then;
   updateCharge(then);
   if(firstPress)hint("길게 누를수록 더 높이 튀어요");
@@ -1891,10 +1902,14 @@ function updateCharge(now){
   hold.elapsed=Math.max(0,(now-hold.startedAt)/1000);
   if(previous<1 && charge(hold)===1)hint("지금 놓으면 가장 높이 튀어요");
 }
-function letGo(){
+function letGo(pointer){
   if(motion.press?.held){
-    updateCharge(performance.now());
+    const now=performance.now();
+    updateCharge(now);
+    const held=motion.press;
+    if(pointer && held.elapsed<.2)lastTap={x:pointer.x,y:pointer.y,at:held.at,time:now};
     release(motion);
+    play("release",.52+.33*charge(held));
     hint();
   }
   schedule();
@@ -1911,10 +1926,14 @@ function begin(e,kind){
     if(contact)anchor=at;
     if(mode)kind="place";
     else {
+      // Keep the next tap within thumb reach even as the apple leaves the cursor.
+      if(!contact && !motion.asleep && lastTap && performance.now()-lastTap.time<260 &&
+          Math.hypot(e.clientX-lastTap.x,e.clientY-lastTap.y)<32)anchor=lastTap.at;
       if(motion.asleep){handle=hit.handle;link=hit.link}
-      kind=handle>=0?"move":link>=0?"unlink":contact?"push":"surface";
+      kind=handle>=0?"move":link>=0?"unlink":anchor!==undefined?"push":"surface";
     }
   }else if(kind!=="orbit" && !enterTool(kind))return;
+  lastTap=null;
   e.preventDefault();
   e.currentTarget.setPointerCapture(e.pointerId);
   drag={id:e.pointerId,kind,startingTool,handle,anchor,link,yaw,pitch,x:e.clientX,y:e.clientY,moved:false};
@@ -1922,7 +1941,7 @@ function begin(e,kind){
     drag.start=e.timeStamp;
     drag.scale=view.r;
     drag.threshold=kind==="surface"?9:Math.min(22,Math.max(12,view.r*.19));
-    if(contact && motion.free && (!motion.asleep || !supported())){
+    if(contact && motion.free && !supported()){
       takeHold();
       drag.kind="carry";
       play("press",.65);
@@ -1932,7 +1951,7 @@ function begin(e,kind){
   }
   if(kind==="push"){
     const radius=Math.max(1,...body.fruit.map(a=>Math.hypot(a.x,a.z)+1));
-    push(contact.x/radius,contact.z/radius,anchor);
+    push((contact?.x??0)/radius,(contact?.z??0)/radius,anchor);
   }
   if(kind==="orbit"){hover=-1;hint("상하좌우로 끌어 시점을 돌려 보세요")}
   if(kind==="unlink")hint("가운데를 톡 누르면 연결 포크가 빠져요");
@@ -1976,7 +1995,8 @@ function finish(e){
     send(drag.speed,drag.lift);
     drag=null;return;
   }
-  const {kind,moved,startingTool,handle,link}=drag;
+  const pointer=drag;
+  const {kind,moved,startingTool,handle,link}=pointer;
   const action=["push","surface","orbit","unlink"].includes(kind)?null:aimAt(e);
   drag=null;
   if(kind==="orbit"){
@@ -1988,7 +2008,7 @@ function finish(e){
     if(!moved)commit({type:"unlink",id:link});else hint();
     return;
   }
-  if(kind==="push"){letGo();return}
+  if(kind==="push"){letGo(pointer);return}
   if(kind==="move"&&!moved){commit({type:"remove",id:handle});return}
   if((kind==="attach"||kind==="fork")&&!moved){select(startingTool===kind?"":kind);return}
   if(action)commit(action);
