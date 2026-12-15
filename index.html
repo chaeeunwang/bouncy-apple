@@ -1860,6 +1860,7 @@ const bounceGravity = 34;
 const fullLift = 4.2;
 const contactEpsilon = 1e-6;
 const supportMargin = .003;
+const forkInertia = .28;
 
 export function charge(hold) {
   return Math.min(1,(hold.elapsed??hold.t)/1.2);
@@ -2068,6 +2069,10 @@ export function buildRadius(body){
     ...body.feet.map(p=>Math.hypot(p.x,p.y,p.z)+.18));
 }
 
+function inertiaPerApple(body){
+  return (body.inertia+forkInertia*body.feet.length)/body.fruit.length;
+}
+
 // Orbit about the build's centre. Re-express only its offset on the desk
 // in the new view, leaving the orientation and contact forces untouched.
 export function orbitCenter(m,angle){
@@ -2095,7 +2100,7 @@ export function grab(body,m,yaw,ceiling=Infinity){
   const radius=buildRadius(body);
   const dx=Math.cos(yaw),dz=-Math.sin(yaw),x=old?.x??0,z=old?.z??0;
   m.free={axes,radius,ceiling,x,z,dx,dz,held:true,vx:0,omega:0,
-    inertia:(body.inertia+.28*body.feet.length)/body.fruit.length,
+    inertia:inertiaPerApple(body),
     distance:0,carry:0};
   m.press=null;m.tip=null;m.asleep=false;m.quiet=0;m.v=0;
   const gap=-support(body,m);
@@ -2224,6 +2229,58 @@ function tumble(body,m,lane){
   return impact;
 }
 
+// Once the legs unload, keep the angular velocity about the same world
+// axis until the next impact. A straight jump can stay on the spring solver.
+function takeOff(body,m,speed,roll,pitch){
+  const omega=Math.hypot(roll,pitch);
+  m.spin=m.tiltSpeed=0;
+  if(!m.free && omega<1e-7){
+    m.press=null;m.v=-speed;m.contact=false;
+    return;
+  }
+  if(!m.free)grab(body,m,0);
+  launch(m,0,speed);
+  if(omega>=1e-7){
+    m.free.dx=roll/omega;
+    m.free.dz=pitch/omega;
+    m.free.omega=omega;
+  }
+}
+
+// A caught build keeps its orientation under the pointer. Resolve the
+// stored load through just the feet reached during compression.
+function releaseCaught(body,m,hold,compression){
+  const t=m.free,stroke=Math.min(compression,hold.clearance);
+  const radius=t?.radius??buildRadius(body);
+  const inertia=t?.inertia??inertiaPerApple(body);
+  let load=0,momentX=0,momentZ=0,energy=0;
+  for(const f of body.feet){
+    const tip=pose(f,m);
+    const bend=tip.y+stroke;
+    if(bend<=0)continue;
+    const x=tip.x-(t?.x??0),z=tip.z-(t?.z??0);
+    const bias=1+.55*(hold.offset*x+hold.depthOffset*z)/radius;
+    const force=bend*bias*forkStiffness(tip,pose(body.fruit[f.at],m));
+    const pivot=inertia+x*x+z*z;
+    momentX-=force*x/pivot;
+    momentZ-=force*z/pivot;
+    load+=force;
+    energy+=.5*force*bend;
+  }
+  const room=Math.max(0,(t?.ceiling??hold.ceiling??Infinity)+hold.from);
+  // Share spring work between lift and rotation, after raising the fruit
+  // back to the uncompressed position.
+  const roll=load?momentX/load:0,pitch=load?momentZ/load:0;
+  const work=Math.max(0,energy/body.fruit.length-bounceGravity*stroke);
+  const available=work/(1+inertia*(roll*roll+pitch*pitch));
+  const speed=Math.sqrt(2*Math.min(bounceGravity*Math.min(m.lift,room),available));
+  takeOff(body,m,speed,roll*speed,pitch*speed);
+}
+
+function forkStiffness(tip,root){
+  return 465+Math.min(190,Math.abs(tip.y-root.y)*66);
+}
+
 export function advance(body,motion,maxLift=fullLift,lane=7) {
   const s=motion, mass=body.fruit.length;
   if(s.asleep)return 0;
@@ -2268,19 +2325,10 @@ export function advance(body,motion,maxLift=fullLift,lane=7) {
       // The legs can still flex once the rigid fruit reaches the table.
       hold.forkLoad=compression*down;
       s.y=hold.from+Math.min(hold.forkLoad,hold.clearance);
-      if(hold.recovery===1){
-        const room=Math.max(0,(s.free?.ceiling??hold.ceiling??Infinity)+hold.from);
-        const speed=Math.sqrt(2*bounceGravity*Math.min(s.lift,room));
-        if(s.free)launch(s,0,speed);
-        else{
-          // Keep upright jumps on their springs. Catching them as a throw
-          // would freeze a small lean into the next landing.
-          s.y=hold.from;s.v=-speed;s.contact=false;s.press=null;
-        }
-      }
+      if(hold.recovery===1)releaseCaught(body,s,hold,compression);
       return 0;
     }
-    const lean=target*Math.min(.095,s.cap)/Math.max(1,Math.hypot(hold.offset,hold.depthOffset));
+    const lean=target*Math.min(.035,s.cap)/Math.max(1,Math.hypot(hold.offset,hold.depthOffset));
     s.angle=hold.angle*(1-target)+lean*hold.offset;
     s.tilt=hold.tilt*(1-target)+lean*hold.depthOffset;
     const goal=-body.bottom+compression;
@@ -2304,7 +2352,7 @@ export function advance(body,motion,maxLift=fullLift,lane=7) {
     const tip=pose(f,s);
     if(tip.y<=0)continue;
     const root=pose(body.fruit[f.at],s);
-    const stiffness=465+Math.min(190,Math.abs(tip.y-root.y)*66);
+    const stiffness=forkStiffness(tip,root);
     const arm=tip.z*ca;
     const speed=s.v+s.spin*tip.x+s.tiltSpeed*arm;
     const push=Math.max(0,stiffness*tip.y+damping*speed);
@@ -2314,6 +2362,10 @@ export function advance(body,motion,maxLift=fullLift,lane=7) {
     if(!s.contact)impact=Math.max(impact,speed);
   }
   s.contact=force>0;
+  if(!s.contact && s.v<0 && (s.spin || s.tiltSpeed) && support(body,s)<=0){
+    takeOff(body,s,-s.v,s.spin,s.tiltSpeed*ca);
+    if(s.free)return tumble(body,s,lane);
+  }
   const limit=Math.sqrt(2*bounceGravity*(s.lift??maxLift));
   s.v=Math.max(-limit,s.v+(bounceGravity-force/mass)*step);
   s.y+=s.v*step;
@@ -2321,7 +2373,7 @@ export function advance(body,motion,maxLift=fullLift,lane=7) {
   // The contact forces are normal to the table, so they produce roll
   // and pitch only. Diagonal fruit layouts couple these two axes.
   const ct=Math.cos(s.tilt),st=Math.sin(s.tilt);
-  let rollI=.48*mass,pitchI=rollI,crossI=0;
+  let rollI=.48*mass+forkInertia*body.feet.length,pitchI=rollI,crossI=0;
   for(const p of body.fruit){
     const y=p.y*ct+(p.z??0)*st, z=(p.z??0)*ct-p.y*st;
     rollI+=p.x*p.x+y*y;
@@ -2331,8 +2383,8 @@ export function advance(body,motion,maxLift=fullLift,lane=7) {
   const determinant=rollI*pitchI-crossI*crossI;
   const rollAccel=(rollTorque*pitchI-pitchTorque*crossI)/determinant;
   const pitchAccel=(pitchTorque*rollI-rollTorque*crossI)/determinant;
-  s.spin+=(rollAccel-48*s.angle-6*s.spin)*step;
-  s.tiltSpeed+=(pitchAccel-48*s.tilt-6*s.tiltSpeed)*step;
+  s.spin+=(rollAccel-6*s.spin)*step;
+  s.tiltSpeed+=(pitchAccel-6*s.tiltSpeed)*step;
   const rate=Math.max(1,Math.hypot(s.spin,s.tiltSpeed)/3.8);
   s.spin/=rate;
   s.tiltSpeed/=rate;
@@ -3044,7 +3096,10 @@ export function makeStage(canvas){
       }
       if(tip!==-1)chosen={id:tip};
     }
-    return {at:appleHit?.object.userData.index??closest,point:appleHit?.point,
+    // The visible centre of a fruit is on its near skin. The closest point
+    // on the pointer ray removes that extra lever without changing edit hits.
+    const pressPoint=appleHit && ray.ray.closestPointToPoint(appleHit.object.position,new V());
+    return {at:appleHit?.object.userData.index??closest,point:appleHit?.point,pressPoint,
       handle:chosen?.id??-1,link:chosen?.link??-1,tip};
   }
   function direction(hit,at,x,y){
@@ -3493,7 +3548,7 @@ function begin(e,kind){
   let handle=-1,anchor,link=-1,contact;
   if(kind==="canvas"){
     const hit=pick(e),at=hit.at;
-    contact=hit.point;
+    contact=hit.pressPoint;
     if(contact)anchor=at;
     if(mode)kind="place";
     else {
@@ -3521,8 +3576,11 @@ function begin(e,kind){
     }
   }
   if(kind==="push"){
-    const radius=Math.max(1,...body.fruit.map(a=>Math.hypot(a.x,a.z)+1));
-    push((contact?.x??0)/radius,(contact?.z??0)/radius,anchor);
+    const placed=onTable(motion,view),x=placed.free?.x??0,z=placed.free?.z??0;
+    const fruit=body.fruit.map(p=>pose(p,placed));
+    const radius=Math.max(...fruit.map(p=>Math.hypot(p.x-x,p.z-z)+1));
+    const point=contact??fruit[anchor];
+    push((point.x-x)/radius,(point.z-z)/radius,anchor);
   }
   if(kind==="orbit"){
     ghost=null;hover=-1;
